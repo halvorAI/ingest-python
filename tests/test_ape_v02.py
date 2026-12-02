@@ -78,3 +78,17 @@ def _b64(segment: str) -> bytes:
     import base64
 
     return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def test_v03_requires_declared_gaps_and_an_rfc7638_thumbprint() -> None:
+    """APE v0.3 adds no fields, only two rules (halvorai-app P9.51)."""
+    seller = load("x402-settled-payee-observed.v0.2.json")
+    assert validate_event({**seller, "ape_version": "0.3"}) == []
+    undeclared = {**seller, "ape_version": "0.3", "attribution_gaps": seller["attribution_gaps"][1:]}
+    assert validate_event(undeclared)
+    bad_tp = {**seller, "ape_version": "0.3", "agent": {"id": "unattributed", "key_thumbprint": "not-a-thumbprint"}}
+    assert validate_event(bad_tp)
+    good_tp = {**seller, "ape_version": "0.3", "agent": {"id": "unattributed", "key_thumbprint": "A" * 43}}
+    assert validate_event(good_tp) == []
+    # The same rules do not apply to 0.2: v0.2 events are unchanged.
+    assert validate_event({**undeclared, "ape_version": "0.2"}) == []

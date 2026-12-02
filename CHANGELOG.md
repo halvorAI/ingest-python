@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- An event that leaves out its instruction, owner or agent now declares each one as `not_provided` in `attribution_gaps`, after any gaps you or an adapter declared. Silence no longer reads as "no gaps" (APE v0.3). Events are still sent as `0.1` or `0.2`, the lowest version that holds them, so APIs that predate v0.3 keep accepting them. An event with no instruction now goes out as `0.2`.
+- After a batch fails with no spool, or an event is refused locally as invalid, the next accepted batch carries `HalvorAI-Producer-Drops: dropped=<n>, invalid=<n>`, once. The API records it, so a gap in the stream is visible. APIs that predate it ignore the header.
+- Validation accepts `ape_version` `0.3`: missing attribution must be declared in `attribution_gaps`, and `agent.key_thumbprint` must be an RFC 7638 JWK thumbprint.
+
 ## 0.7.0 (2026-11-25)
 
 Needs a HalvorAI API that accepts APE v0.2. Events that use no v0.2 field are still sent as v0.1.

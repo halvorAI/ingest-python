@@ -27,7 +27,7 @@ from .ids import new_event_id, now_utc
 from .redact import redact_deep, redact_text
 from .sign import sign_event
 from .spool import DEFAULT_MAX_AGE_S, DEFAULT_MAX_BYTES, Spool
-from .validate import v02_fields_used, validate_event
+from .validate import v02_fields_used, v03_gaps_required, validate_event
 
 
 def _package_version() -> str:
@@ -65,6 +65,25 @@ INSTRUCTION_FIELDS = (
 # The owner when the caller names none. APE v0.2 says so with `type: "unknown"` instead of the v0.1
 # placeholder `business` plus an `owner_type` label (halvorAI/halvorai-app#99).
 UNKNOWN_OWNER = {"id": "unattributed", "type": "unknown", "unknown_reason": "not_provided"}
+
+# Header for events this process dropped and has not reported yet (`specs/04-api.md` §3). A header,
+# not a body field, so an API that predates it ignores it instead of refusing the batch.
+DROP_REPORT_HEADER = "HalvorAI-Producer-Drops"
+
+
+def _declare_missing_attribution(event: dict[str, Any]) -> None:
+    """Declare each missing instruction, owner or agent as `not_provided` (APE v0.3).
+
+    Silence must not read as "no gaps". Gaps the caller or an adapter declared come first and are
+    kept; the event then meets the v0.3 rule whatever version it is sent as.
+    """
+    given = event.get("attribution_gaps")
+    given_list = list(given) if isinstance(given, list) else []
+    declared = {g.get("field") for g in given_list if isinstance(g, Mapping)}
+    added = [{"field": f, "reason": "not_provided"} for f in v03_gaps_required(event) if f not in declared]
+    if added:
+        event["attribution_gaps"] = [*given_list, *added]
+
 
 # Top-level APE v0.2 fields an `emit()` input may carry as they are.
 V02_PASS_THROUGH = ("attribution_gaps", "delivery", "report")
@@ -155,6 +174,8 @@ class HalvorClient:
     _replay_requested: bool = field(default=False, init=False, repr=False)
     _spool_cooldown_until: float = field(default=0.0, init=False, repr=False)
     _http: httpx.Client | None = field(default=None, init=False, repr=False)
+    # Drop counts (dropped, invalid) the API has acknowledged, so each drop is reported once.
+    _drops_reported: tuple[int, int] = field(default=(0, 0), init=False, repr=False)
     _spool: Spool | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -414,6 +435,7 @@ class HalvorClient:
         for key in ("instrument", "evidence", "related", "labels", *V02_PASS_THROUGH):
             if input_event.get(key) is not None:
                 event[key] = input_event[key]
+        _declare_missing_attribution(event)
         # v0.1 unless the event uses a v0.2 field, so plain events stay readable by v0.1 receivers.
         event["ape_version"] = "0.2" if v02_fields_used(event) else "0.1"
         return event
@@ -602,17 +624,21 @@ class HalvorClient:
         url = events_url(self.endpoint or default_endpoint(self.api_key, self.environment))
         if self._http is None:
             self._http = httpx.Client(timeout=30.0, transport=self.transport)
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        drops = self._unreported_drops()
+        if drops is not None:
+            headers[DROP_REPORT_HEADER] = f"dropped={drops[0]}, invalid={drops[1]}"
         try:
             res = self._http.post(
                 url,
                 content=json.dumps({"events": envelopes}, separators=(",", ":"), ensure_ascii=False).encode(
                     "utf-8"
                 ),
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
+                headers=headers,
             )
         except Exception as exc:
             return _Outcome("retry", error={"message": str(exc) or "network error"})
@@ -628,7 +654,20 @@ class HalvorClient:
             results = body.get("results", []) if isinstance(body, dict) else []
         except ValueError:
             return _Outcome("retry", status, error={"message": "invalid response body"})
+        if drops is not None:
+            # The API took the batch, so it has the count; each drop is reported once.
+            with self._lock:
+                self._drops_reported = (self._drops_reported[0] + drops[0], self._drops_reported[1] + drops[1])
         return _Outcome("ok", status, results=results if isinstance(results, list) else [])
+
+    def _unreported_drops(self) -> tuple[int, int] | None:
+        """Drops the API has not been told about: events that failed delivery with no spool, and
+        events refused locally as invalid. Sent with the next batch so a gap in the stream is visible
+        to the receiver. None when there is nothing new."""
+        with self._lock:
+            dropped = self._stats.dropped - self._drops_reported[0]
+            invalid = self._stats.dropped_invalid - self._drops_reported[1]
+        return (dropped, invalid) if dropped > 0 or invalid > 0 else None
 
     def _apply_results(self, envelopes: list[Envelope], results: list[Any]) -> None:
         """Count each event by the status the API gave it, as the Node.js SDK does."""

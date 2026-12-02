@@ -418,6 +418,30 @@ def v02_fields_used(event: Mapping[str, Any]) -> list[str]:
     return out
 
 
+# RFC 7638 JWK thumbprint: base64url SHA-256 with no padding (APE v0.3).
+JWK_THUMBPRINT = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+
+def v03_gaps_required(event: Mapping[str, Any]) -> list[str]:
+    """Fields an event leaves out or marks unknown, each of which v0.3 requires in `attribution_gaps`.
+
+    Silence about a missing instruction, owner or agent must not read as "no gaps"
+    (`specs/02-ape-schema.md` §6.2). An `agent.reported` event always has an instruction.
+    """
+
+    def obj(v: Any) -> Mapping[str, Any]:
+        return v if isinstance(v, Mapping) else {}
+
+    out: list[str] = []
+    if obj(event.get("agent")).get("id") == "unattributed":
+        out.append("agent")
+    if obj(event.get("owner")).get("type") == "unknown":
+        out.append("owner")
+    if event.get("type") != "agent.reported" and event.get("instruction") is None:
+        out.append("instruction")
+    return out
+
+
 class _Versioned(_Strict):
     @model_validator(mode="before")
     @classmethod
@@ -426,6 +450,15 @@ class _Versioned(_Strict):
             used = v02_fields_used(data)
             if used:
                 raise ValueError(f"v0.2 field in a 0.1 event: {', '.join(used)}")
+        if isinstance(data, Mapping) and data.get("ape_version") == "0.3":
+            thumbprint = (data.get("agent") or {}).get("key_thumbprint") if isinstance(data.get("agent"), Mapping) else None
+            if isinstance(thumbprint, str) and not JWK_THUMBPRINT.match(thumbprint):
+                raise ValueError("agent.key_thumbprint: not an RFC 7638 JWK thumbprint")
+            gaps = data.get("attribution_gaps")
+            declared = {g.get("field") for g in gaps if isinstance(g, Mapping)} if isinstance(gaps, list) else set()
+            missing = [f for f in v03_gaps_required(data) if f not in declared]
+            if missing:
+                raise ValueError(f"attribution_gaps: missing and not declared: {', '.join(missing)}")
         return data
 
 
@@ -452,7 +485,7 @@ def _luhn(digits: str) -> bool:
 
 
 class ApeEvent(_Versioned):
-    ape_version: Literal["0.1", "0.2"]
+    ape_version: Literal["0.1", "0.2", "0.3"]
     id: EventId
     type: Literal[
         "payment.requested",
@@ -501,7 +534,7 @@ class ApeEvent(_Versioned):
 class ApeReportEvent(_Versioned):
     """APE v0.2 `agent.reported`: what the agent told its owner. Not a payment."""
 
-    ape_version: Literal["0.1", "0.2"]
+    ape_version: Literal["0.1", "0.2", "0.3"]
     id: EventId
     type: Literal["agent.reported"]
     occurred_at: DateTime
