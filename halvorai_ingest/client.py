@@ -8,7 +8,9 @@ Node.js SDK (`@halvorai/ingest`).
 from __future__ import annotations
 
 import atexit
+import base64
 import dataclasses
+import hashlib
 import json
 import os
 import random
@@ -21,13 +23,14 @@ from typing import Any, Callable, Literal, Mapping
 
 import httpx
 
+from .canonical import canonicalize
 from .context import current_context
 from .hash import evidence_sha256, hash_instruction, normalise_instruction_text
 from .ids import new_event_id, now_utc
 from .redact import redact_deep, redact_text
 from .sign import sign_event
 from .spool import DEFAULT_MAX_AGE_S, DEFAULT_MAX_BYTES, Spool
-from .validate import v02_fields_used, validate_event
+from .validate import JOIN_KEY, v02_fields_used, v03_gaps_required, validate_event
 
 
 def _package_version() -> str:
@@ -65,6 +68,65 @@ INSTRUCTION_FIELDS = (
 # The owner when the caller names none. APE v0.2 says so with `type: "unknown"` instead of the v0.1
 # placeholder `business` plus an `owner_type` label (halvorAI/halvorai-app#99).
 UNKNOWN_OWNER = {"id": "unattributed", "type": "unknown", "unknown_reason": "not_provided"}
+
+# Header for events this process dropped and has not reported yet (`specs/04-api.md` §3). A header,
+# not a body field, so an API that predates it ignores it instead of refusing the batch.
+DROP_REPORT_HEADER = "HalvorAI-Producer-Drops"
+
+
+def _declare_missing_attribution(event: dict[str, Any]) -> None:
+    """Declare each missing instruction, owner or agent as `not_provided` (APE v0.3).
+
+    Silence must not read as "no gaps". Gaps the caller or an adapter declared come first and are
+    kept; the event then meets the v0.3 rule whatever version it is sent as.
+    """
+    given = event.get("attribution_gaps")
+    given_list = list(given) if isinstance(given, list) else []
+    declared = {g.get("field") for g in given_list if isinstance(g, Mapping)}
+    added = [{"field": f, "reason": "not_provided"} for f in v03_gaps_required(event) if f not in declared]
+    if added:
+        event["attribution_gaps"] = [*given_list, *added]
+
+
+_STREAM_FIELDS = ("stream_id", "seq", "prev_hash")
+_V03_PAYMENT_FIELDS = ("join_key", "settled_at", "settled_at_source")
+
+
+def _strip_v03_fields(event: dict[str, Any]) -> None:
+    """Remove the APE v0.3 optional fields, for an event sent as `0.1` or `0.2`."""
+    for key, fields in (("source", _STREAM_FIELDS), ("agent", ("payment_addresses",)), ("payment", _V03_PAYMENT_FIELDS)):
+        part = event.get(key)
+        if isinstance(part, dict):
+            for f in fields:
+                part.pop(f, None)
+
+
+def derive_join_key(payment: Mapping[str, Any]) -> str | None:
+    """`payment.join_key` from what the rail gave (APE v0.3, §6.2.1), or None.
+
+    The payer's and the payee's record of one payment then carry the same value.
+    """
+    raw_ref = payment.get("rail_ref")
+    ref: Mapping[str, Any] = raw_ref if isinstance(raw_ref, Mapping) else {}
+
+    def s(v: Any) -> str | None:
+        return v if isinstance(v, str) and v else None
+
+    rail = payment.get("rail")
+    network, nonce = s(ref.get("network")), s(ref.get("nonce"))
+    ntid, e2e = s(ref.get("network_transaction_id")), s(ref.get("end_to_end_id"))
+    digest = s(payment.get("checkout_digest"))
+    key: str | None = None
+    if rail == "x402" and network is not None and nonce is not None:
+        key = f"x402:{network}:{nonce.lower()}"
+    elif rail == "card" and ntid is not None:
+        key = f"card:{ntid}"
+    elif rail == "bank_transfer" and e2e is not None:
+        key = f"bank:{e2e}"
+    elif digest is not None:
+        key = f"checkout:{digest}"
+    return key if key is not None and JOIN_KEY.match(key) else None
+
 
 # Top-level APE v0.2 fields an `emit()` input may carry as they are.
 V02_PASS_THROUGH = ("attribution_gaps", "delivery", "report")
@@ -138,6 +200,10 @@ class HalvorClient:
     spool_max_age: float = DEFAULT_MAX_AGE_S
     #: Flush (up to 2 s) when the interpreter exits normally.
     exit_hook: bool = True
+    #: The highest APE version to send. "0.2" (the default) sends the lowest version that holds the
+    #: event and leaves the v0.3 fields out, for APIs that do not know 0.3 yet. "0.3" sends every event
+    #: as 0.3, with a join key where the rail gives one and this process's stream position.
+    max_ape_version: Literal["0.2", "0.3"] = "0.2"
 
     _queue: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -155,7 +221,18 @@ class HalvorClient:
     _replay_requested: bool = field(default=False, init=False, repr=False)
     _spool_cooldown_until: float = field(default=0.0, init=False, repr=False)
     _http: httpx.Client | None = field(default=None, init=False, repr=False)
+    # Drop counts (dropped, invalid) the API has acknowledged, so each drop is reported once.
+    _drops_reported: tuple[int, int] = field(default=(0, 0), init=False, repr=False)
     _spool: Spool | None = field(default=None, init=False, repr=False)
+    # This client's APE v0.3 stream: a new client starts a new one, so a restart is not a gap.
+    _stream_id: str = field(
+        default_factory=lambda: base64.urlsafe_b64encode(os.urandom(12)).decode().rstrip("="),
+        init=False,
+        repr=False,
+    )
+    _stream_seq: int = field(default=0, init=False, repr=False)
+    _stream_prev_hash: str | None = field(default=None, init=False, repr=False)
+    _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._cond = threading.Condition(self._lock)
@@ -259,30 +336,57 @@ class HalvorClient:
             cloned = deepcopy(dict(input_event))
             built = self._build_event(cloned, current_context(), event_id)
             self._redact_event(built)
-            problems = validate_event(built)
-            if problems:
-                self._count("emitted", "dropped_invalid")
-                self.notify(
-                    {
-                        "code": "invalid_event",
-                        "message": "event failed schema validation",
-                        "eventId": event_id,
-                        "details": problems,
-                    }
-                )
+            if self.max_ape_version != "0.3":
+                self._accept(built, event_id)
                 return event_id
-            with self._cond:
-                self._queue.append(built)
-                self._stats.emitted += 1
-                self._ensure_worker()
-                if len(self._queue) >= self.batch_size:
-                    self._send_now = True
-                    self._cond.notify_all()
+            # Placing, checking and queueing happen as one step, so the queue keeps stream order and a
+            # refused event takes no place in the stream.
+            with self._stream_lock:
+                self._place_in_stream(built)
+                if self._accept(built, event_id):
+                    self._stream_seq += 1
+                    digest = hashlib.sha256(canonicalize(built).encode("utf-8")).hexdigest()
+                    self._stream_prev_hash = f"sha256:{digest}"
             return event_id
         except Exception as exc:
             self._count("emitted", "dropped_invalid")
             self.notify({"code": "invalid_event", "message": str(exc) or "emit failed", "eventId": event_id})
             return event_id
+
+    def _accept(self, built: dict[str, Any], event_id: str) -> bool:
+        """Validate and queue a built event; report and count it when it is refused."""
+        problems = validate_event(built)
+        if problems:
+            self._count("emitted", "dropped_invalid")
+            self.notify(
+                {
+                    "code": "invalid_event",
+                    "message": "event failed schema validation",
+                    "eventId": event_id,
+                    "details": problems,
+                }
+            )
+            return False
+        with self._cond:
+            self._queue.append(built)
+            self._stats.emitted += 1
+            self._ensure_worker()
+            if len(self._queue) >= self.batch_size:
+                self._send_now = True
+                self._cond.notify_all()
+        return True
+
+    def _place_in_stream(self, event: dict[str, Any]) -> None:
+        """The next position in this client's stream; the client owns it, so a caller's is replaced."""
+        source = event.get("source")
+        if not isinstance(source, dict):
+            return
+        for f in _STREAM_FIELDS:
+            source.pop(f, None)
+        source["stream_id"] = self._stream_id
+        source["seq"] = self._stream_seq + 1
+        if self._stream_prev_hash is not None:
+            source["prev_hash"] = self._stream_prev_hash
 
     def emit_report(
         self,
@@ -414,6 +518,16 @@ class HalvorClient:
         for key in ("instrument", "evidence", "related", "labels", *V02_PASS_THROUGH):
             if input_event.get(key) is not None:
                 event[key] = input_event[key]
+        _declare_missing_attribution(event)
+        if self.max_ape_version == "0.3":
+            payment = event.get("payment")
+            if isinstance(payment, dict) and payment.get("join_key") is None:
+                join_key = derive_join_key(payment)
+                if join_key is not None:
+                    payment["join_key"] = join_key
+            event["ape_version"] = "0.3"
+            return event
+        _strip_v03_fields(event)
         # v0.1 unless the event uses a v0.2 field, so plain events stay readable by v0.1 receivers.
         event["ape_version"] = "0.2" if v02_fields_used(event) else "0.1"
         return event
@@ -602,17 +716,21 @@ class HalvorClient:
         url = events_url(self.endpoint or default_endpoint(self.api_key, self.environment))
         if self._http is None:
             self._http = httpx.Client(timeout=30.0, transport=self.transport)
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        drops = self._unreported_drops()
+        if drops is not None:
+            headers[DROP_REPORT_HEADER] = f"dropped={drops[0]}, invalid={drops[1]}"
         try:
             res = self._http.post(
                 url,
                 content=json.dumps({"events": envelopes}, separators=(",", ":"), ensure_ascii=False).encode(
                     "utf-8"
                 ),
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
+                headers=headers,
             )
         except Exception as exc:
             return _Outcome("retry", error={"message": str(exc) or "network error"})
@@ -628,7 +746,20 @@ class HalvorClient:
             results = body.get("results", []) if isinstance(body, dict) else []
         except ValueError:
             return _Outcome("retry", status, error={"message": "invalid response body"})
+        if drops is not None:
+            # The API took the batch, so it has the count; each drop is reported once.
+            with self._lock:
+                self._drops_reported = (self._drops_reported[0] + drops[0], self._drops_reported[1] + drops[1])
         return _Outcome("ok", status, results=results if isinstance(results, list) else [])
+
+    def _unreported_drops(self) -> tuple[int, int] | None:
+        """Drops the API has not been told about: events that failed delivery with no spool, and
+        events refused locally as invalid. Sent with the next batch so a gap in the stream is visible
+        to the receiver. None when there is nothing new."""
+        with self._lock:
+            dropped = self._stats.dropped - self._drops_reported[0]
+            invalid = self._stats.dropped_invalid - self._drops_reported[1]
+        return (dropped, invalid) if dropped > 0 or invalid > 0 else None
 
     def _apply_results(self, envelopes: list[Envelope], results: list[Any]) -> None:
         """Count each event by the status the API gave it, as the Node.js SDK does."""

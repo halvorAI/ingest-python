@@ -196,6 +196,27 @@ def _finish(
     return mapped
 
 
+def _settlement(charge: Any) -> dict[str, Any]:
+    """APE v0.3 fields from an expanded `latest_charge`: when Stripe recorded the charge, and the card
+    network's transaction id as the join key. The client sends them only with `max_ape_version="0.3"`.
+    """
+    charge = _as_dict(charge)
+    if charge is None:
+        return {}
+    out: dict[str, Any] = {}
+    created = _num(charge.get("created"))
+    if created is not None:
+        at = datetime.fromtimestamp(created, tz=timezone.utc)
+        out["settled_at"] = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
+        out["settled_at_source"] = "processor"
+    details = _as_dict(charge.get("payment_method_details"))
+    card = _as_dict(details.get("card")) if details else None
+    ntid = _str(card.get("network_transaction_id")) if card else None
+    if ntid is not None:
+        out["join_key"] = f"card:{ntid}"
+    return out
+
+
 def _payment_intent(event: Mapping[str, Any], obj: dict[str, Any], etype: str, status: str) -> dict[str, Any]:
     pid = _str(obj.get("id")) or "pi_unknown"
     attr = _attribution(_metadata(obj))
@@ -220,6 +241,8 @@ def _payment_intent(event: Mapping[str, Any], obj: dict[str, Any], etype: str, s
     account = _str(obj.get("on_behalf_of"))
     if account is not None:
         rail_ref["account"] = account
+    if status == "settled":
+        payment.update(_settlement(obj.get("latest_charge")))
     mapped = _finish(event, etype, "stripe", attr, payment, _payee_from_connect(obj), obj)
     if spt is not None:
         mapped["instrument"] = {"type": "stripe_spt"}

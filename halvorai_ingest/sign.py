@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from .canonical import canonicalize
 
 HEADER_TYP = "ape+jws"
-APE_VERSIONS = ("0.1", "0.2")
+APE_VERSIONS = ("0.1", "0.2", "0.3")
 
 
 def _ape_version(event: Mapping[str, Any]) -> str:

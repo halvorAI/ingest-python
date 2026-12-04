@@ -137,6 +137,16 @@ with HalvorClient() as halvor:
 
 </details>
 
+## APE v0.3 fields
+
+Events go out as `0.1` or `0.2` by default, so APIs that predate v0.3 keep accepting them. Once yours accepts v0.3, pass `max_ape_version="0.3"`:
+
+```python
+halvor = HalvorClient(max_ape_version="0.3")
+```
+
+Every event then goes out as `0.3` with its place in this client's stream (`source.stream_id`, `seq` and `prev_hash`, the hash of the previous event as signed), so a receiver can tell when one never arrived or was changed. The client also adds `payment.join_key` when the rail gives one (x402 nonce, card network transaction id, bank end-to-end id or checkout digest), so the payer's and the payee's records of a payment match. The Stripe adapter adds `payment.settled_at` and a card join key when `latest_charge` is expanded. Under `0.3` an `agent.key_thumbprint` must be an RFC 7638 thumbprint.
+
 ## x402
 
 Put the HalvorAI transport under the `httpx` client your agent pays with. Payment requirements, signed payment payloads and settlement responses become events. Headers are only read; nothing in the payment path changes.

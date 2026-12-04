@@ -312,3 +312,35 @@ def test_unknown_instruction_keys_are_dropped_and_event_level_replaces_context()
     assert instruction["id"] == "evt_level"
     assert set(instruction) == {"id", "hash"}
     client.close()
+
+
+def test_reports_drops_with_the_next_accepted_batch_once() -> None:
+    """halvorai-app P9.53: a dropped or locally refused event is reported once, in a header."""
+    headers: list[str | None] = []
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        headers.append(request.headers.get("HalvorAI-Producer-Drops"))
+        return httpx.Response(503) if calls["n"] == 1 else accept(request)
+
+    client, _, _ = http_client(handler)
+    client.emit(EVENT)
+    client.flush(timeout=5)  # 503 with no retries and no spool: one event dropped
+    client.emit({"type": "payment.settled", "payment": PAYMENT})  # no payee: refused locally
+    client.emit(EVENT)
+    client.flush(timeout=5)
+    client.emit(EVENT)
+    client.flush(timeout=5)
+    client.close()
+    assert (client.stats().dropped, client.stats().dropped_invalid) == (1, 1)
+    assert headers == [None, "dropped=1, invalid=1", None]
+
+
+def test_an_older_api_that_ignores_the_header_still_accepts_the_batch() -> None:
+    client, _, _ = http_client(accept)
+    client.emit({"type": "payment.settled"})
+    client.emit(EVENT)
+    client.flush(timeout=5)
+    client.close()
+    assert client.stats().accepted == 1
