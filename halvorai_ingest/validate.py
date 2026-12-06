@@ -71,6 +71,16 @@ GapReason = Literal["not_visible_to_observer", "not_provided"]
 # v0.3 (§6.2.1): one value on both sides of a payment, derived from the rail.
 JOIN_KEY = re.compile(r"^[a-z0-9]+:[!-~]{1,250}$")
 JoinKey = Annotated[str, StringConstraints(strict=True, pattern=r"^[a-z0-9]+:[!-~]{1,250}$")]
+# v0.3 (§6.2.1): the join_key prefixes each rail may use. `checkout:` (AP2 and Verifiable Intent)
+# fits any rail; the others name an id the rail itself issues, so they fit only that rail.
+JOIN_KEY_PREFIXES: dict[str, tuple[str, ...]] = {
+    "x402": ("x402", "checkout"),
+    "card": ("card", "checkout"),
+    "stripe": ("card", "checkout"),
+    "bank_transfer": ("bank", "checkout"),
+    "stablecoin": ("checkout",),
+    "mpp": ("checkout",),
+}
 StreamId = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{8,64}$")]
 
 
@@ -227,6 +237,12 @@ class _PaymentBase(_Strict):
             raise ValueError("failure_reason is required when status is failed")
         if (self.settled_at is None) != (self.settled_at_source is None):
             raise ValueError("settled_at and settled_at_source go together")
+        rail = getattr(self, "rail", None)
+        allowed = JOIN_KEY_PREFIXES.get(rail) if isinstance(rail, str) else None
+        if self.join_key is not None and allowed is not None:
+            if self.join_key.split(":", 1)[0] not in allowed:
+                starts = ": or ".join(allowed)
+                raise ValueError(f"a {rail} payment's join_key starts with {starts}:")
         return self
 
 

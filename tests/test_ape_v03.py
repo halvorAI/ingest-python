@@ -47,6 +47,8 @@ def test_a_02_event_cannot_use_a_v03_field() -> None:
         lambda e: e["payment"].pop("settled_at_source"),
         lambda e: e["payment"].update(join_key="X402:not-lowercase-prefix"),
         lambda e: e["payment"].update(join_key="x402:has space"),
+        lambda e: e["payment"].update(join_key="x402:eip155:8453:0xab"),  # stablecoin takes checkout: only
+        lambda e: e["payment"].update(join_key="bank:E2E-1"),
         lambda e: e["agent"].update(payment_addresses=[{"network": "eip155:8453", "address": ""}]),
     ],
 )
@@ -54,6 +56,13 @@ def test_the_v03_field_rules(mutate: Callable[[dict[str, Any]], Any]) -> None:
     event = load("stablecoin-settled-payer-side.v0.3.json")
     assert event["source"].get("seq", 0) >= 2
     mutate(event)
+    assert validate_event(event)
+
+
+def test_an_x402_payment_refuses_a_card_join_key() -> None:
+    event = load("x402-settled-payee-observed.v0.3.json")
+    assert validate_event(event) == []
+    event["payment"]["join_key"] = "card:583012"
     assert validate_event(event)
 
 
