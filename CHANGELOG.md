@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-07)
+
+APE v0.3 is off by default: turn it on with `max_ape_version="0.3"` once your HalvorAI API accepts it. The default needs an API that accepts APE v0.2, because an event with no instruction now goes out as `0.2`.
 
 ### Added
 
