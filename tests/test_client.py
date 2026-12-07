@@ -6,6 +6,7 @@ from pathlib import Path
 
 from halvorai_ingest import HalvorClient, agent_context, verify_event
 from halvorai_ingest.hash import hash_instruction
+from halvorai_ingest.validate import validate_event
 
 VECTOR = Path(__file__).resolve().parent / "fixtures" / "sign-vector.json"
 
@@ -99,8 +100,13 @@ def test_unknown_owner_is_unknown_with_no_label_stopgap() -> None:
 
 
 def test_a_fully_attributed_event_stays_v01() -> None:
-    event = _emit_one(agent={"id": "agt_1"}, owner={"id": "own_real", "type": "person"})
+    event = _emit_one(
+        agent={"id": "agt_1"},
+        owner={"id": "own_real", "type": "person"},
+        instruction={"id": "ins_1", "text": "Buy one export"},
+    )
     assert event["ape_version"] == "0.1"
+    assert "attribution_gaps" not in event
     assert "labels" not in event
 
 
@@ -145,3 +151,26 @@ def test_emit_report_hashes_the_message_and_has_no_payment() -> None:
     assert "Done, paid once." not in json.dumps(event)
 
 
+
+
+def test_declares_a_missing_instruction_owner_or_agent_instead_of_staying_silent() -> None:
+    """APE v0.3 (halvorai-app P9.51): silence must not read as "no gaps"."""
+    event = _emit_one()
+    assert "instruction" not in event
+    assert event["attribution_gaps"] == [
+        {"field": "agent", "reason": "not_provided"},
+        {"field": "owner", "reason": "not_provided"},
+        {"field": "instruction", "reason": "not_provided"},
+    ]
+    assert event["ape_version"] == "0.2"
+    # The same event meets the v0.3 rule as it stands.
+    assert validate_event({**event, "ape_version": "0.3"}) == []
+
+
+def test_keeps_a_declared_gap_and_adds_only_what_is_still_missing() -> None:
+    event = _emit_one(
+        agent={"id": "agt_1"},
+        owner={"id": "own_1", "type": "person"},
+        attribution_gaps=[{"field": "instruction", "reason": "not_visible_to_observer"}],
+    )
+    assert event["attribution_gaps"] == [{"field": "instruction", "reason": "not_visible_to_observer"}]

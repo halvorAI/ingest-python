@@ -1,8 +1,9 @@
-"""APE v0.1 and v0.2 validation before signing, so a malformed event is dropped and reported, never sent.
+"""APE v0.1, v0.2 and v0.3 validation before signing, so a malformed event is dropped and reported, never sent.
 
 Mirrors the TypeScript SDK's zod model (`packages/schema/src/ape.ts`), which matches the published
 JSON Schemas at https://schema.halvorai.com/ape/v0.1.json and /ape/v0.2.json, plus the card-number
-guard. A `0.1` event that uses a v0.2 field is refused, as the v0.1 schema refuses it.
+guard. A `0.1` event that uses a v0.2 field is refused, as the v0.1 schema refuses it, and a `0.1` or
+`0.2` event that uses a v0.3 field is refused too.
 """
 
 from __future__ import annotations
@@ -67,6 +68,20 @@ FourDigits = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9]{4}$"
 RefValue = Union[Annotated[str, StringConstraints(strict=True)], Annotated[int, Field(strict=True)]]
 CheckoutDigest = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{43}$")]
 GapReason = Literal["not_visible_to_observer", "not_provided"]
+# v0.3 (§6.2.1): one value on both sides of a payment, derived from the rail.
+JOIN_KEY = re.compile(r"^[a-z0-9]+:[!-~]{1,250}$")
+JoinKey = Annotated[str, StringConstraints(strict=True, pattern=r"^[a-z0-9]+:[!-~]{1,250}$")]
+# v0.3 (§6.2.1): the join_key prefixes each rail may use. `checkout:` (AP2 and Verifiable Intent)
+# fits any rail; the others name an id the rail itself issues, so they fit only that rail.
+JOIN_KEY_PREFIXES: dict[str, tuple[str, ...]] = {
+    "x402": ("x402", "checkout"),
+    "card": ("card", "checkout"),
+    "stripe": ("card", "checkout"),
+    "bank_transfer": ("bank", "checkout"),
+    "stablecoin": ("checkout",),
+    "mpp": ("checkout",),
+}
+StreamId = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{8,64}$")]
 
 
 class _Strict(BaseModel):
@@ -91,6 +106,27 @@ class Source(_Strict):
         "stripe", "stripe-issuing", "x402-client", "x402-server", "mpp-server", "mcp", "manual", "custom"
     ]
     perspective: Literal["payer", "payee", "facilitator", "network"] | None = None
+    # v0.3 (§6.2.1): a self-hosted stream is a chain of seq and prev_hash per process.
+    stream_id: StreamId | None = None
+    seq: Annotated[int, Field(strict=True, ge=1)] | None = None
+    prev_hash: Sha256 | None = None
+
+    @model_validator(mode="after")
+    def _stream(self) -> "Source":
+        if (self.seq is None) != (self.stream_id is None):
+            raise ValueError("seq and stream_id go together")
+        if self.prev_hash is not None and self.seq is None:
+            raise ValueError("prev_hash needs seq")
+        if self.seq is not None and self.seq >= 2 and self.prev_hash is None:
+            raise ValueError("prev_hash is required when seq is 2 or more")
+        if self.seq == 1 and self.prev_hash is not None:
+            raise ValueError("the first event of a stream has no prev_hash")
+        return self
+
+
+class PaymentAddress(_Strict):
+    network: Caip2
+    address: Annotated[str, StringConstraints(strict=True, min_length=1), _max(128)]
 
 
 class Kya(_Strict):
@@ -107,6 +143,8 @@ class Agent(_Strict):
     version: S64 | None = None
     key_thumbprint: S64 | None = None
     kya: Kya | None = None
+    # v0.3 (§6.2.1): the wallets the agent pays from.
+    payment_addresses: Annotated[list[PaymentAddress], Field(max_length=8)] | None = None
 
 
 class Owner(_Strict):
@@ -188,11 +226,23 @@ class _PaymentBase(_Strict):
     failure_reason: S128 | None = None
     description: S256 | None = None
     category: S64 | None = None
+    # v0.3 (§6.2.1)
+    join_key: JoinKey | None = None
+    settled_at: DateTime | None = None
+    settled_at_source: Literal["block", "network", "processor"] | None = None
 
     @model_validator(mode="after")
     def _failure_reason(self) -> "_PaymentBase":
         if self.status == "failed" and self.failure_reason is None:
             raise ValueError("failure_reason is required when status is failed")
+        if (self.settled_at is None) != (self.settled_at_source is None):
+            raise ValueError("settled_at and settled_at_source go together")
+        rail = getattr(self, "rail", None)
+        allowed = JOIN_KEY_PREFIXES.get(rail) if isinstance(rail, str) else None
+        if self.join_key is not None and allowed is not None:
+            if self.join_key.split(":", 1)[0] not in allowed:
+                starts = ": or ".join(allowed)
+                raise ValueError(f"a {rail} payment's join_key starts with {starts}:")
         return self
 
 
@@ -418,6 +468,45 @@ def v02_fields_used(event: Mapping[str, Any]) -> list[str]:
     return out
 
 
+# RFC 7638 JWK thumbprint: base64url SHA-256 with no padding (APE v0.3).
+JWK_THUMBPRINT = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+
+def v03_gaps_required(event: Mapping[str, Any]) -> list[str]:
+    """Fields an event leaves out or marks unknown, each of which v0.3 requires in `attribution_gaps`.
+
+    Silence about a missing instruction, owner or agent must not read as "no gaps"
+    (`specs/02-ape-schema.md` §6.2). An `agent.reported` event always has an instruction.
+    """
+
+    def obj(v: Any) -> Mapping[str, Any]:
+        return v if isinstance(v, Mapping) else {}
+
+    out: list[str] = []
+    if obj(event.get("agent")).get("id") == "unattributed":
+        out.append("agent")
+    if obj(event.get("owner")).get("type") == "unknown":
+        out.append("owner")
+    if event.get("type") != "agent.reported" and event.get("instruction") is None:
+        out.append("instruction")
+    return out
+
+
+def v03_fields_used(event: Mapping[str, Any]) -> list[str]:
+    """Paths of the APE v0.3 optional fields in an event, so a `0.1` or `0.2` event using one is refused."""
+
+    def obj(v: Any) -> Mapping[str, Any]:
+        return v if isinstance(v, Mapping) else {}
+
+    source = obj(event.get("source"))
+    payment = obj(event.get("payment"))
+    out = [f"source.{k}" for k in ("stream_id", "seq", "prev_hash") if k in source]
+    if "payment_addresses" in obj(event.get("agent")):
+        out.append("agent.payment_addresses")
+    out += [f"payment.{k}" for k in ("join_key", "settled_at", "settled_at_source") if k in payment]
+    return out
+
+
 class _Versioned(_Strict):
     @model_validator(mode="before")
     @classmethod
@@ -426,6 +515,19 @@ class _Versioned(_Strict):
             used = v02_fields_used(data)
             if used:
                 raise ValueError(f"v0.2 field in a 0.1 event: {', '.join(used)}")
+        if isinstance(data, Mapping) and data.get("ape_version") in ("0.1", "0.2"):
+            used = v03_fields_used(data)
+            if used:
+                raise ValueError(f"v0.3 field in a 0.1 or 0.2 event: {', '.join(used)}")
+        if isinstance(data, Mapping) and data.get("ape_version") == "0.3":
+            thumbprint = (data.get("agent") or {}).get("key_thumbprint") if isinstance(data.get("agent"), Mapping) else None
+            if isinstance(thumbprint, str) and not JWK_THUMBPRINT.match(thumbprint):
+                raise ValueError("agent.key_thumbprint: not an RFC 7638 JWK thumbprint")
+            gaps = data.get("attribution_gaps")
+            declared = {g.get("field") for g in gaps if isinstance(g, Mapping)} if isinstance(gaps, list) else set()
+            missing = [f for f in v03_gaps_required(data) if f not in declared]
+            if missing:
+                raise ValueError(f"attribution_gaps: missing and not declared: {', '.join(missing)}")
         return data
 
 
@@ -452,7 +554,7 @@ def _luhn(digits: str) -> bool:
 
 
 class ApeEvent(_Versioned):
-    ape_version: Literal["0.1", "0.2"]
+    ape_version: Literal["0.1", "0.2", "0.3"]
     id: EventId
     type: Literal[
         "payment.requested",
@@ -501,7 +603,7 @@ class ApeEvent(_Versioned):
 class ApeReportEvent(_Versioned):
     """APE v0.2 `agent.reported`: what the agent told its owner. Not a payment."""
 
-    ape_version: Literal["0.1", "0.2"]
+    ape_version: Literal["0.1", "0.2", "0.3"]
     id: EventId
     type: Literal["agent.reported"]
     occurred_at: DateTime
