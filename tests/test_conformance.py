@@ -1,7 +1,8 @@
 """ape-schema conformance data: the same verdicts and bytes as every other APE implementation.
 
 The files in tests/fixtures/conformance are copied from
-https://github.com/halvorAI/ape-schema/tree/main/conformance. Refresh them when the schema changes.
+https://github.com/halvorAI/ape-schema/tree/main/conformance. Refresh them with
+`python scripts/sync_conformance.py`; a weekly workflow fails when they differ.
 """
 
 from __future__ import annotations

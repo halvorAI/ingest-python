@@ -1,0 +1,14 @@
+# Fails when the copied ape-schema fixtures differ from ape-schema main.
+name: Conformance fixtures
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/sync_conformance.py --check
