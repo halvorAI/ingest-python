@@ -85,6 +85,8 @@ with agent_context(
 halvor.flush(timeout=5)
 ```
 
+This is [`examples/offline_quickstart.py`](examples/offline_quickstart.py), which the tests run. [`examples/x402_offline.py`](examples/x402_offline.py) does the same for an x402 payment, against a mock server. From a clone: `uv run python examples/x402_offline.py`.
+
 `emit` returns at once and never raises; a background thread signs and sends events. Instruction text is hashed on your machine and never sent. Anyone with the public half of the key (the JWK without `d`) can check an envelope with `verify_event(envelope["event"], envelope["sig"], public_key)`.
 
 ## Send to HalvorAI (early access)
